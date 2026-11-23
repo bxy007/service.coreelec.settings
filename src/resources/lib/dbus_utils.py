@@ -3,6 +3,7 @@
 # Copyright (C) 2020-present Team CoreELEC (https://coreelec.org)
 
 import asyncio
+import concurrent.futures
 import threading
 
 import dbussy
@@ -150,7 +151,8 @@ def call_method(bus_name, path, interface, method_name, *args, **kwargs):
 
 
 async def call_async_method(bus_name, path, interface, method_name, *args, **kwargs):
-    interface = await BUS[bus_name][path].get_async_interface(interface)
+    timeout = kwargs.pop('timeout', dbussy.DBUS.TIMEOUT_USE_DEFAULT)
+    interface = await BUS[bus_name][path].get_async_interface(interface, timeout=timeout)
     method = getattr(interface, method_name)
     result = await method(*args, **kwargs)
     first = next(iter(result or []), None)
@@ -160,7 +162,11 @@ async def call_async_method(bus_name, path, interface, method_name, *args, **kwa
 def run_method(bus_name, path, interface, method_name, *args, **kwargs):
     future = asyncio.run_coroutine_threadsafe(call_async_method(
         bus_name, path, interface, method_name, *args, **kwargs), LOOP)
-    return future.result(timeout=30)
+    try:
+        return future.result(timeout=30)
+    except concurrent.futures.TimeoutError:
+        future.cancel()
+        raise
 
 
 try:
