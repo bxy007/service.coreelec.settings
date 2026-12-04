@@ -15,11 +15,10 @@ import tarfile
 import oeWindows
 import threading
 import subprocess
-import shutil
 from xml.dom import minidom
 import datetime
 import tempfile
-from functools import cmp_to_key
+import urllib.parse
 
 class updates:
 
@@ -127,6 +126,7 @@ class updates:
                                 'value': ['manual'],
                                 },
                             'values': [],
+                            'literal_values': True,
                             'InfoText': 760,
                             'order': 8,
                             },
@@ -184,6 +184,9 @@ class updates:
             self.nox_keyboard_layouts = False
             self.last_update_check = 0
             self.update_json = None
+            self.update_json_complete = False
+            self.channel_catalogs = {}
+            self.download_lock = threading.Lock()
             self.arrVariants = {}
             self.oe.dbg_log('updates::__init__', 'exit_function', self.oe.LOGDEBUG)
         except Exception as e:
@@ -369,8 +372,8 @@ class updates:
             self.oe.dbg_log('updates::load_menu', 'enter_function', self.oe.LOGDEBUG)
             # Manual updates still need the channel/build choices. Fetch them
             # when the user opens this page instead of on every startup.
-            if self.update_json is None:
-                self.update_json = self.build_json()
+            if self.update_json is None or not self.update_json_complete:
+                self.update_json = self.build_json(retry_failed=True)
                 self.struct['update']['settings']['Channel']['values'] = self.get_channels()
                 self.struct['update']['settings']['Build']['values'] = self.get_available_builds()
             self.oe.winOeMain.build_menu(self.struct)
@@ -381,8 +384,11 @@ class updates:
     def set_value(self, listItem):
         try:
             self.oe.dbg_log('updates::set_value', 'enter_function', self.oe.LOGDEBUG)
-            self.struct[listItem.getProperty('category')]['settings'][listItem.getProperty('entry')]['value'] = listItem.getProperty('value')
-            self.oe.write_setting('updates', listItem.getProperty('entry'), str(listItem.getProperty('value')))
+            category = listItem.getProperty('category')
+            entry = listItem.getProperty('entry')
+            value = listItem.getProperty('value')
+            if self.oe.write_setting('updates', entry, value):
+                self.struct[category]['settings'][entry]['value'] = value
             self.oe.dbg_log('updates::set_value', 'exit_function', self.oe.LOGDEBUG)
         except Exception as e:
             self.oe.dbg_log('updates::set_value', 'ERROR: (' + repr(e) + ')')
@@ -420,40 +426,30 @@ class updates:
                 self.set_value(listItem)
             self.update_json = self.build_json()
             self.struct['update']['settings']['Channel']['values'] = self.get_channels()
-            if not self.struct['update']['settings']['Channel']['values'] is None:
-                if not self.struct['update']['settings']['Channel']['value'] in self.struct['update']['settings']['Channel']['values']:
-                    self.struct['update']['settings']['Channel']['value'] = None
             self.struct['update']['settings']['Build']['values'] = self.get_available_builds()
             self.oe.dbg_log('updates::set_custom_channel', 'exit_function', self.oe.LOGDEBUG)
         except Exception as e:
             self.oe.dbg_log('updates::set_custom_channel', 'ERROR: (' + repr(e) + ')')
 
-    def custom_sort_train(self, a, b):
-        a_items = a.split('-')
-        b_items = b.split('-')
-
-        a_builder = a_items[0]
-        b_builder = b_items[0]
-
-        if (a_builder == b_builder):
-          return (float(b_items[1]) - float(a_items[1]))
-        elif (a_builder < b_builder):
-          return -1
-        elif (a_builder > b_builder):
-          return +1
+    @staticmethod
+    def custom_sort_train(name):
+        builder, _, train = name.partition('-')
+        components = train.partition('-')[0].split('.')
+        if all(component.isdecimal() for component in components):
+            try:
+                version = tuple(-int(component) for component in components)
+                # The final positive component sorts shorter versions after their patches.
+                return builder, 0, (*version, 1), name
+            except ValueError:
+                pass
+        return builder, 1, (), name
 
     def get_channels(self):
         try:
-            self.oe.dbg_log('updates::get_channels', 'enter_function', self.oe.LOGDEBUG)
-            channels = []
-            self.oe.dbg_log('updates::get_channels', str(self.update_json), self.oe.LOGDEBUG)
-            if not self.update_json is None:
-                for channel in self.update_json:
-                    channels.append(channel)
-            self.oe.dbg_log('updates::get_channels', 'exit_function', self.oe.LOGDEBUG)
-            return sorted(list(set(channels)), key=cmp_to_key(self.custom_sort_train))
+            return sorted(self.update_json or (), key=self.custom_sort_train)
         except Exception as e:
             self.oe.dbg_log('updates::get_channels', 'ERROR: (' + repr(e) + ')')
+            return []
 
     def do_manual_update(self, listItem=None):
         try:
@@ -465,28 +461,25 @@ class updates:
             self.update_json = update_json
             builds = self.get_available_builds()
             self.struct['update']['settings']['Build']['values'] = builds
+            if not builds:
+                return
             xbmcDialog = xbmcgui.Dialog()
             buildSel = xbmcDialog.select(self.oe._(32020), builds)
             if buildSel > -1:
-                listItem = builds[buildSel]
-                self.struct['update']['settings']['Build']['value'] = listItem
-                channel = self.struct['update']['settings']['Channel']['value']
-                regex = re.compile(self.update_json[channel]['prettyname_regex'])
+                build = builds[buildSel]
+                archive = self.get_available_builds(build)
+                if archive is None:
+                    return
+                settings = self.struct['update']['settings']
+                channel = self.update_json[settings['Channel']['value']]
                 longname = '-'.join([self.oe.DISTRIBUTION, self.oe.ARCHITECTURE, self.oe.VERSION])
-                if regex.search(longname):
-                    version = regex.findall(longname)[0]
-                else:
-                    version = self.oe.VERSION
-                if self.struct['update']['settings']['Build']['value'] != '':
-                    self.update_file = self.update_json[self.struct['update']['settings']['Channel']['value']]['url'] + self.get_available_builds(self.struct['update']['settings']['Build']['value'])
-                    message = '%s: %s\n%s: %s\n%s' % (self.oe._(32188), version, self.oe._(32187), self.struct['update']['settings']['Build']['value'], self.oe._(32180))
-                    answer = xbmcDialog.yesno('CoreELEC Update', message)
-                    xbmcDialog = None
-                    del xbmcDialog
-                    if answer:
-                        self.update_in_progress = True
-                        self.do_autoupdate()
-                self.struct['update']['settings']['Build']['value'] = ''
+                match = re.search(channel['prettyname_regex'], longname)
+                version = (match.group(1) if match.re.groups == 1 else match.group()) if match else self.oe.VERSION
+                message = '%s: %s\n%s: %s\n%s' % (self.oe._(32188), version, self.oe._(32187), build, self.oe._(32180))
+                if xbmcDialog.yesno('CoreELEC Update', message):
+                    self.update_file = channel['url'] + archive
+                    self.update_in_progress = True
+                    self.do_autoupdate()
             self.oe.dbg_log('updates::do_manual_update', 'exit_function', self.oe.LOGDEBUG)
         except Exception as e:
             self.oe.dbg_log('updates::do_manual_update', 'ERROR: (' + repr(e) + ')')
@@ -497,72 +490,105 @@ class updates:
             if url is None:
                 url = self.UPDATE_DOWNLOAD_URL % ('update.coreelec.org', '', 'releases.php')
             data = self.oe.load_url(url)
-            if not data is None:
-                update_json = json.loads(data)
-            else:
-                update_json = None
-            self.oe.dbg_log('updates::get_json', 'exit_function', self.oe.LOGDEBUG)
-            return update_json
+            if data is None:
+                return
+            catalog = json.loads(data)
+            if not isinstance(catalog, dict):
+                return
+            channels = {}
+            for name, channel in catalog.items():
+                if not name or not isinstance(channel, dict) or not isinstance(channel.get('url'), str):
+                    continue
+                pattern = channel.get('prettyname_regex')
+                projects = channel.get('project')
+                if not isinstance(pattern, str) or not isinstance(projects, dict):
+                    continue
+                project = projects.get(self.oe.ARCHITECTURE, {'releases': {}})
+                if not isinstance(project, dict) or not isinstance(project.get('releases'), dict):
+                    continue
+                try:
+                    re.compile(pattern)
+                    if project['releases'] and not self._catalog_builds(channel):
+                        continue
+                except (re.error, OverflowError):
+                    continue
+                channels[name] = channel
+            return channels if channels or not catalog else None
         except Exception as e:
             self.oe.dbg_log('updates::get_json', 'ERROR: (' + repr(e) + ')')
 
-    def build_json(self, notify_error=False):
+    def build_json(self, notify_error=False, retry_failed=False):
         try:
             self.oe.dbg_log('updates::build_json', 'enter_function', self.oe.LOGDEBUG)
-            update_json = self.get_json()
-            if self.struct['update']['settings']['ShowCustomChannels']['value'] == '1':
-                custom_urls = []
-                for i in 1,2,3:
-                    custom_urls.append(self.struct['update']['settings']['CustomChannel' + str(i)]['value'])
-                for custom_url in custom_urls:
-                    if custom_url != '':
-                        custom_update_json = self.get_json(custom_url)
-                        if not custom_update_json is None:
-                            for channel in custom_update_json:
-                                update_json[channel] = custom_update_json[channel]
-                        elif notify_error:
-                            ok_window = xbmcgui.Dialog()
-                            answer = ok_window.ok(self.oe._(32191), 'Custom URL is not valid, or currently inaccessible.\n\n%s' % custom_url)
-                            if not answer:
-                                return
+            settings = self.struct['update']['settings']
+            feeds = [(None, None)]
+            if settings['ShowCustomChannels']['value'] == '1':
+                for slot in ('CustomChannel1', 'CustomChannel2', 'CustomChannel3'):
+                    if settings[slot]['value']:
+                        feeds.append((settings[slot]['name'], settings[slot]['value']))
+
+            cached = self.channel_catalogs if retry_failed else {}
+            catalogs = {}
+            update_json = {}
+            complete = True
+            for label, url in feeds:
+                if url in catalogs:
+                    catalog = catalogs[url]
+                elif url in cached:
+                    catalog = cached[url]
+                else:
+                    catalog = self.get_json(url)
+                if catalog is None:
+                    complete = False
+                    if label is not None and notify_error:
+                        answer = xbmcgui.Dialog().ok(self.oe._(32191), '%s\n\nCustom URL is not valid, or currently inaccessible.' % self.oe._(label))
+                        if not answer:
+                            self.update_json_complete = False
+                            return
+                    continue
+                catalogs[url] = catalog
+                update_json.update(catalog)
+
+            self.channel_catalogs = catalogs
+            self.update_json_complete = complete
             self.oe.dbg_log('updates::build_json', 'exit_function', self.oe.LOGDEBUG)
-            return update_json
+            return update_json if catalogs else None
         except Exception as e:
+            self.update_json_complete = False
             self.oe.dbg_log('updates::build_json', 'ERROR: (' + repr(e) + ')')
+
+    def _catalog_builds(self, channel):
+        regex = re.compile(channel['prettyname_regex'])
+        project = channel['project'].get(self.oe.ARCHITECTURE, {})
+        releases = []
+        for order, release in project.get('releases', {}).items():
+            try:
+                name = release['file']['name']
+                if isinstance(name, str):
+                    releases.append((int(order), name))
+            except (KeyError, TypeError, ValueError):
+                continue
+        builds = {}
+        for _, name in sorted(releases, key=lambda release: release[0], reverse=True):
+            match = regex.search(name)
+            if match:
+                label = match.group(1) if regex.groups == 1 else match.group()
+                if label:
+                    builds.setdefault(label, name)
+        for label in list(builds):
+            if label.endswith('.tar'):
+                builds.pop(label.removesuffix('.tar'), None)
+        return builds
 
     def get_available_builds(self, shortname=None):
         try:
-            self.oe.dbg_log('updates::get_available_builds', 'enter_function', self.oe.LOGDEBUG)
-            channel = self.struct['update']['settings']['Channel']['value']
-            update_files = []
-            build = None
-            if not self.update_json is None:
-                if channel != '':
-                    if channel in self.update_json:
-                        regex = re.compile(self.update_json[channel]['prettyname_regex'])
-                        if self.oe.ARCHITECTURE in self.update_json[channel]['project']:
-                            tagstrip = []
-                            for i in sorted(self.update_json[channel]['project'][self.oe.ARCHITECTURE]['releases'], key=int, reverse=True):
-                                if shortname is None:
-                                    tagname = regex.findall(self.update_json[channel]['project'][self.oe.ARCHITECTURE]['releases'][i]['file']['name'])[0]
-                                    if tagname != tagname.strip('.tar'):
-                                        tagstrip.append(tagname.strip('.tar'))
-                                    update_files.append(tagname)
-                                else:
-                                    build = self.update_json[channel]['project'][self.oe.ARCHITECTURE]['releases'][i]['file']['name']
-                                    if build.startswith(shortname + '/'):
-                                        break
-
-                            for tag in tagstrip:
-                                update_files = [i for i in update_files if i != tag]
-                                self.oe.dbg_log('updates::get_available_builds', 'removed tag name "%s" from list' % (tag))
-            self.oe.dbg_log('updates::get_available_builds', 'exit_function', self.oe.LOGDEBUG)
-            if build is None:
-                return update_files
-            else:
-                return build
+            selected = self.struct['update']['settings']['Channel']['value']
+            channel = (self.update_json or {}).get(selected)
+            builds = self._catalog_builds(channel) if channel else {}
+            return builds.get(shortname) if shortname is not None else list(builds)
         except Exception as e:
             self.oe.dbg_log('updates::get_available_builds', 'ERROR: (' + repr(e) + ')')
+            return [] if shortname is None else None
 
     def fetch_update_json(self):
         try:
@@ -595,9 +621,8 @@ class updates:
 
                 self.oe.dbg_log('updates::fetch_update_json', 'URL: %s' % url, 0)
                 update_json = self.oe.load_url(url)
-                if update_json != '':
-                    break
-            return update_json
+                if update_json:
+                    return update_json
 
         except Exception as e:
             self.oe.dbg_log('updates::fetch_update_json', 'ERROR: (' + repr(e) + ')')
@@ -612,7 +637,7 @@ class updates:
                 return
             update_json = self.fetch_update_json()
             self.oe.dbg_log('updates::check_updates_v2', 'RESULT: %s' % repr(update_json), self.oe.LOGDEBUG)
-            if update_json != '':
+            if update_json:
                 update_json = json.loads(update_json)
                 self.last_update_check = time.time()
                 if 'update' in update_json['data'] and 'folder' in update_json['data']:
@@ -634,27 +659,45 @@ class updates:
             self.oe.dbg_log('updates::check_updates_v2', 'ERROR: (' + repr(e) + ')')
 
     def do_autoupdate(self, listItem=None, silent=False):
+        if not self.download_lock.acquire(blocking=False):
+            return
+        staged = False
         try:
             self.oe.dbg_log('updates::do_autoupdate', 'enter_function', self.oe.LOGDEBUG)
-            if hasattr(self, 'update_file'):
-                if not os.path.exists(self.LOCAL_UPDATE_DIR):
-                    os.makedirs(self.LOCAL_UPDATE_DIR)
-                downloaded = self.oe.download_file(self.update_file, self.oe.TEMP + 'update_file', silent)
-                if not downloaded is None:
-                    self.update_file = self.update_file.split('/')[-1]
-                    if self.struct['update']['settings']['UpdateNotify']['value'] == '1':
-                        self.oe.notify(self.oe._(32363), self.oe._(32366))
-                    shutil.move(self.oe.TEMP + 'update_file', self.LOCAL_UPDATE_DIR + self.update_file)
-                    subprocess.call('sync', shell=True, stdin=None, stdout=None, stderr=None)
-                    ceReboot = xbmcgui.Dialog().yesno('CoreELEC', 'An update has been downloaded, would you like to reboot now to apply it?')
-                    if(ceReboot):
-                        xbmc.restart()
-                else:
-                    delattr(self, 'update_in_progress')
+            source = getattr(self, 'update_file', None)
+            if not source:
+                return
+            if source.startswith('/'):
+                name = os.path.basename(source)
+            else:
+                name = urllib.parse.unquote(os.path.basename(urllib.parse.urlsplit(source).path), errors='surrogateescape')
+            suffix = next((ext for ext in ('.tar', '.img.gz', '.img') if name.lower().endswith(ext)), None)
+            if suffix is None:
+                raise ValueError('Update URL has no supported archive extension')
+            stem = re.sub(r'[^\x20-\x7e]|[/\\]', '_', name[:-len(suffix)]).strip(' .')
+            filename = (stem or 'update') + suffix
 
+            os.makedirs(self.LOCAL_UPDATE_DIR, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.LOCAL_UPDATE_DIR, prefix='.download-') as scratch:
+                downloaded = self.oe.download_file(source, os.path.join(scratch, 'archive'), silent)
+                if downloaded is None:
+                    return
+                os.replace(downloaded, os.path.join(self.LOCAL_UPDATE_DIR, filename))
+                staged = True
+
+            self.update_file = filename
+            subprocess.call('sync', shell=True, stdin=None, stdout=None, stderr=None)
+            if self.struct['update']['settings']['UpdateNotify']['value'] == '1':
+                self.oe.notify(self.oe._(32363), self.oe._(32366))
+            if xbmcgui.Dialog().yesno('CoreELEC', 'An update has been downloaded, would you like to reboot now to apply it?'):
+                xbmc.restart()
             self.oe.dbg_log('updates::do_autoupdate', 'exit_function', self.oe.LOGDEBUG)
         except Exception as e:
-            self.oe.dbg_log('updates::do_autoupdate', 'ERROR: (' + repr(e) + ')')
+            self.oe.dbg_log('updates::do_autoupdate', 'ERROR: (' + type(e).__name__ + ')')
+        finally:
+            if not staged:
+                self.__dict__.pop('update_in_progress', None)
+            self.download_lock.release()
 
     def get_rpi_flashing_state(self):
         try:

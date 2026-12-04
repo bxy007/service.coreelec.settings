@@ -7,6 +7,7 @@
 import xbmc
 import xbmcgui
 import xbmcaddon
+import json
 import os
 import time
 import re
@@ -146,16 +147,16 @@ class mainWindow(xbmcgui.WindowXMLDialog):
                                 dictProperties['InfoText'] = self.oe._(setting['InfoText'])
                             if 'validate' in setting:
                                 dictProperties['validate'] = setting['validate']
-                            if 'values' in setting:
-                                dictProperties['values'] = '~~~'.join(setting['values'])
-                                if setting['type'] == 'multivalue':
-                                    current_value = setting['value']
-                                    for item in setting['values']:
-                                        if '###' in item:
-                                            label, value = item.split('###', 1)
-                                            if value == current_value:
-                                                dictProperties['display_label'] = label
-                                                break
+                            if setting['type'] == 'multivalue':
+                                choices = []
+                                for item in setting.get('values') or ():
+                                    label, value = item, item
+                                    if not setting.get('literal_values') and '###' in item:
+                                        label, value = item.split('###', 1)
+                                    choices.append((label, value))
+                                    if value == setting['value'] and 'display_label' not in dictProperties:
+                                        dictProperties['display_label'] = label
+                                dictProperties['values'] = json.dumps(choices)
                             if isinstance(setting['name'], str):
                                 name = setting['name']
                             else:
@@ -255,37 +256,18 @@ class mainWindow(xbmcgui.WindowXMLDialog):
                 strTyp = selectedItem.getProperty('typ')
                 strValue = selectedItem.getProperty('value')
                 if strTyp == 'multivalue':
-                    items1 = []
-                    items2 = []
-                    current_label = None
-                    for item in selectedItem.getProperty('values').split('~~~'):
-                        if item != '###':
-                            boo = item.split('###', 1)
-                            if len(boo) > 1:
-                                i1 = boo[0]
-                                i2 = boo[1]
-                            else:
-                                i1 = item
-                                i2 = item
-                        else:
-                            i1 = ''
-                            i2 = ''
-                        if i2 == strValue:
-                            items1.insert(0, i1)
-                            items2.insert(0, i2)
-                            current_label = i1
-                        else:
-                            # move current on top of the list
-                            items1.append(i1)
-                            items2.append(i2)
-                    if current_label:
-                        selectedItem.setProperty('display_label', current_label)
+                    choices = json.loads(selectedItem.getProperty('values') or '[]')
+                    if not choices:
+                        return
+                    choices.sort(key=lambda choice: choice[1] != strValue)
                     select_window = xbmcgui.Dialog()
                     title = selectedItem.getProperty('menuname')
-                    result = select_window.select(title, items1)
-                    if result >= 0:
-                        selectedItem.setProperty('value', items2[result])
-                        selectedItem.setProperty('display_label', items1[result])
+                    result = select_window.select(title, [label for label, _ in choices])
+                    if result < 0:
+                        return
+                    label, value = choices[result]
+                    selectedItem.setProperty('value', value)
+                    selectedItem.setProperty('display_label', label)
                 elif strTyp == 'text':
                     xbmcKeyboard = xbmc.Keyboard(strValue)
                     result_is_valid = False

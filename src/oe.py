@@ -23,8 +23,10 @@ import defaults
 import shutil
 import hashlib, binascii
 import json
+import tempfile
 
 from xml.dom import minidom
+from xml.sax.saxutils import quoteattr
 from xbmc import LOGDEBUG, LOGINFO, LOGWARNING, LOGERROR
 import xml.etree.ElementTree as ET
 
@@ -39,7 +41,7 @@ xbmcDialog = xbmcgui.Dialog()
 xbmcm = xbmc.Monitor()
 
 is_service = False
-conf_lock = False
+conf_lock = threading.RLock()
 gui_lock = threading.RLock()
 __busy__ = 0
 xbmcIsPlaying = 0
@@ -227,7 +229,7 @@ class ProgressDialog:
 
     def update(self, chunk):
         if self.dialog and self.needsUpdate(chunk):
-            line1 = '%s: %s' % (self.label1, self.source.rsplit('/', 1)[1])
+            line1 = '%s: %s' % (self.label1, self.source.rsplit('/', 1)[-1])
             line2 = '%s: %s KB/s' % (self.label2, f'{self.speed:,}')
             line3 = '%s: %d m %d s' % (self.label3, self.minutes, self.seconds)
             self.dialog.update(self.percent, '%s\n%s\n%s' % (line1, line2, line3))
@@ -246,9 +248,10 @@ class ProgressDialog:
         if self.start == 0:
             self.start = now
 
-        if (now - self.start) >= self.minSampleInterval or not chunk:
-            self.speed = max(int((self.partial_size - self.prev_size) / (now - self.start) / 1024), 1)
-            remain = self.total_size - self.partial_size
+        elapsed = now - self.start
+        if elapsed > 0 and (elapsed >= self.minSampleInterval or not chunk):
+            self.speed = max(int((self.partial_size - self.prev_size) / elapsed / 1024), 1)
+            remain = max(self.total_size - self.partial_size, 0)
             self.minutes = int(remain / 1024 / self.speed / 60)
             self.seconds = int(remain / 1024 / self.speed) % 60
             self.prev_size = self.partial_size
@@ -350,7 +353,7 @@ def set_service_option(service, option, value):
         changed = False
         conf_file_name = '%s/services/%s.conf' % (CONFIG_CACHE, service)
         if os.path.isfile(conf_file_name):
-            with open(conf_file_name, 'r') as conf_file:
+            with open(conf_file_name, 'r', encoding='utf-8') as conf_file:
                 for line in conf_file:
                     if option in line:
                         line = '%s=%s' % (option, value)
@@ -358,7 +361,7 @@ def set_service_option(service, option, value):
                     lines.append(line.strip())
         if changed == False:
             lines.append('%s=%s' % (option, value))
-        with open(conf_file_name, 'w') as conf_file:
+        with open(conf_file_name, 'w', encoding='utf-8') as conf_file:
             conf_file.write('\n'.join(lines) + '\n')
     except Exception as e:
         dbg_log('oe::set_service_option', 'ERROR: (' + repr(e) + ')')
@@ -373,7 +376,7 @@ def get_service_option(service, option, default=None):
         if os.path.exists('%s/services/%s.disabled' % (CONFIG_CACHE, service)):
             conf_file_name = '%s/services/%s.disabled' % (CONFIG_CACHE, service)
         if os.path.exists(conf_file_name):
-            with open(conf_file_name, 'r') as conf_file:
+            with open(conf_file_name, 'r', encoding='utf-8') as conf_file:
                 for line in conf_file:
                     if option in line:
                         if '=' in line:
@@ -416,7 +419,7 @@ def set_service(service, options, state):
                 cfo = '%s/services/%s.disabled' % (CONFIG_CACHE, service)
             if os.path.exists(cfo) and not cfo == cfn:
                 os.remove(cfo)
-            with open(cfn, 'w') as cf:
+            with open(cfn, 'w', encoding='utf-8') as cf:
                 for option in options:
                     cf.write('%s=%s\n' % (option, options[option]))
         else:
@@ -583,60 +586,170 @@ def jsonrpc(query, timeout=10):
 def url_quote(var):
     return urllib.parse.quote(var, safe="")
 
+
+class _AuthenticatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        credentials = req.get_header('Authorization')
+        if credentials:
+            old = urllib.parse.urlsplit(req.full_url)
+            new = urllib.parse.urlsplit(redirected.full_url)
+            default_port = {'http': 80, 'https': 443}
+            old_port = old.port if old.port is not None else default_port.get(old.scheme)
+            new_port = new.port if new.port is not None else default_port.get(new.scheme)
+            if (old.scheme, old.hostname, old_port) == (new.scheme, new.hostname, new_port):
+                redirected.add_unredirected_header('Authorization', credentials)
+        return redirected
+
+
+def _prepare_url_request(url):
+    if not isinstance(url, str):
+        raise TypeError('URL must be a string')
+    if url.startswith('/'):
+        try:
+            return os.fsencode(url), url
+        except UnicodeEncodeError:
+            return url.encode('utf-8', 'surrogateescape'), url
+    if re.search(r'[\x00-\x1f\x7f]', url):
+        raise ValueError('URL contains a control character')
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == 'file':
+        if parts.netloc.lower() not in ('', 'localhost') or not parts.path.startswith('/'):
+            raise ValueError('File URL must refer to an absolute local path')
+        return urllib.parse.unquote_to_bytes(parts.path), parts.path
+    if parts.scheme not in ('http', 'https'):
+        return urllib.request.Request(url), parts.scheme or 'URL'
+
+    userinfo, separator, hostport = parts.netloc.rpartition('@')
+    if not parts.hostname:
+        raise ValueError('HTTP URL is missing a hostname')
+    if hostport.startswith('['):
+        hostname, _, port_suffix = hostport.partition(']')
+        if not hostname.isascii() or (port_suffix and not port_suffix.startswith(':')):
+            raise ValueError('Invalid IP literal in URL')
+        authority = hostname + ']'
+    else:
+        hostname = urllib.parse.unquote(parts.hostname, errors='strict')
+        authority = hostname.encode('idna').decode('ascii')
+        if re.search(r'[:/?#@\[\]%\\\s]', authority):
+            raise ValueError('Invalid hostname in URL')
+    if parts.port is not None:
+        authority += ':' + hostport.rsplit(':', 1)[-1]
+
+    def quote_component(value, safe):
+        # Preserve existing escapes, including their hex case in signed URLs.
+        value = re.sub(r'%(?![0-9a-fA-F]{2})', '%25', value)
+        return urllib.parse.quote(value, safe=safe + '%')
+
+    path = quote_component(parts.path, "/:@!$&'()*+,;=")
+    query = quote_component(parts.query, "/?:@!$&'()*+,;=")
+    request_url = urllib.parse.urlunsplit((parts.scheme, authority, path, '', ''))
+    if '?' in url.partition('#')[0]:
+        request_url += '?' + query
+    request = urllib.request.Request(request_url)
+    if separator:
+        username, _, password = userinfo.partition(':')
+        user_bytes = urllib.parse.unquote_to_bytes(username)
+        credentials = user_bytes + b':' + urllib.parse.unquote_to_bytes(password)
+        if b':' in user_bytes or any(byte < 32 or byte == 127 for byte in credentials):
+            raise ValueError('Invalid HTTP Basic credentials')
+        basic_token = binascii.b2a_base64(credentials, newline=False).decode('ascii')
+        request.add_unredirected_header('Authorization', 'Basic ' + basic_token)
+
+    display_authority = ('***@' if separator else '') + authority
+    display_url = urllib.parse.urlunsplit((parts.scheme, display_authority, parts.path, '', ''))
+    return request, display_url
+
+
+def _open_prepared_url(target, timeout):
+    if isinstance(target, bytes):
+        return open(target, 'rb')
+    if target.has_header('Authorization'):
+        opener = urllib.request.build_opener(_AuthenticatedRedirectHandler())
+        return opener.open(target, timeout=timeout)
+    return urllib.request.urlopen(target, timeout=timeout)
+
+
+def _url_error(error):
+    # Transport exceptions can contain the full request URL, including secrets.
+    if isinstance(error, urllib.error.HTTPError):
+        return 'HTTP status %d' % error.code
+    if isinstance(error, urllib.error.URLError):
+        if isinstance(error.reason, Exception):
+            error = error.reason
+    if isinstance(error, OSError) and error.errno is not None:
+        return '%s (%s)' % (type(error).__name__, os.strerror(error.errno))
+    return type(error).__name__
+
+
 def load_url(url):
+    display_url = 'URL'
     try:
-        request = urllib.request.Request(url)
-        response = urllib.request.urlopen(request)
-        content = response.read()
-        return content.decode('utf-8').strip()
+        target, display_url = _prepare_url_request(url)
+        with _open_prepared_url(target, timeout=10) as response:
+            return response.read().decode('utf-8-sig').strip()
     except Exception as e:
-        dbg_log('oe::load_url(' + url + ')', 'ERROR: (' + repr(e) + ')')
+        dbg_log('oe::load_url(' + display_url + ')', 'ERROR: (' + _url_error(e) + ')')
 
 
 def download_file(source, destination, silent=False):
+    display_url = 'URL'
+    progress = None
+    temporary_path = None
     try:
-        local_file = open(destination, 'wb')
-
-        response = urllib.request.urlopen(urllib.parse.quote(source, safe=':/'))
-
-        progress = ProgressDialog()
-        if not silent:
-            progress.open()
-
-        progress.setSource(source)
-        progress.setSize(int(response.getheader('Content-Length').strip()))
-
-        last_percent = 0
-
-        while not (progress.iscanceled() or xbmcm.abortRequested()):
-            part = response.read(32768)
-
-            progress.sample(part)
-
+        target, display_url = _prepare_url_request(source)
+        local_source = isinstance(target, bytes)
+        with _open_prepared_url(target, timeout=30) as response:
+            length = os.fstat(response.fileno()).st_size if local_source else response.headers.get('Content-Length')
+            total_size = int(length) if length is not None else None
+            progress = ProgressDialog()
             if not silent:
-                progress.update(part)
-            else:
-                if progress.getPercent() - last_percent > 5 or not part:
-                    dbg_log('oe::download_file(%s)' % destination, '%d%% with %d KB/s' % (progress.getPercent(), progress.getSpeed()))
-                    last_percent = progress.getPercent()
+                progress.open()
+            progress.setSource(display_url)
+            progress.setSize(max(total_size or 0, 0))
+            last_percent = 0
 
-            if part:
-                local_file.write(part)
-            else:
-                break
+            directory = os.path.dirname(os.path.abspath(destination))
+            with tempfile.NamedTemporaryFile('wb', dir=directory, prefix='.download-', delete=False) as local_file:
+                temporary_path = local_file.name
+                while not (progress.iscanceled() or xbmcm.abortRequested()):
+                    part = response.read(32768)
+                    progress.sample(part)
+                    if not silent:
+                        progress.update(part)
+                    elif progress.getPercent() - last_percent > 5 or not part:
+                        dbg_log('oe::download_file(%s)' % destination, '%d%% with %d KB/s' % (progress.getPercent(), progress.getSpeed()))
+                        last_percent = progress.getPercent()
+                    if not part:
+                        break
+                    local_file.write(part)
+                if progress.iscanceled() or xbmcm.abortRequested():
+                    return None
+                downloaded_size = local_file.tell()
+                if downloaded_size == 0 or (total_size is not None and downloaded_size != total_size):
+                    dbg_log('oe::download_file(' + display_url + ')', 'ERROR: (Incomplete download)')
+                    return None
+                local_file.flush()
+                os.fsync(local_file.fileno())
 
-        progress.close()
-        local_file.close()
-        response.close()
-
-        if progress.iscanceled() or xbmcm.abortRequested():
-            os.remove(destination)
-            return None
-
+        os.replace(temporary_path, destination)
+        temporary_path = None
         return destination
-
     except Exception as e:
-        dbg_log('oe::download_file(' + source + ', ' + destination + ')', 'ERROR: (' + repr(e) + ')')
+        dbg_log('oe::download_file(' + display_url + ')', 'ERROR: (' + _url_error(e) + ')')
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                dbg_log('oe::download_file', 'ERROR: (' + _url_error(e) + ')')
+        if progress is not None:
+            try:
+                progress.close()
+            except Exception as e:
+                dbg_log('oe::download_file', 'ERROR: (' + _url_error(e) + ')')
 
 
 def copy_file(source, destination, silent=False):
@@ -745,7 +858,7 @@ def openReleaseNotes():
         RNOTES_TITLE = 'Release Notes: CoreELEC %s' % VERSION
 
         #TODO: fix so this can be done in a way that doesn't leave blank line
-        regex = '\[TITLE\](.*?)\[\/TITLE\]'
+        regex = r'\[TITLE\](.*?)\[\/TITLE\]'
         match = re.search(regex, RNOTES, re.IGNORECASE)
         if match:
           RNOTES_TITLE = match.group(1)
@@ -810,47 +923,91 @@ def standby_devices():
     except Exception as e:
         dbg_log('oe::standby_devices', 'ERROR: (' + repr(e) + ')')
 
+def _parse_config(contents):
+    xml_conf = minidom.parseString(contents)
+    if xml_conf.documentElement.tagName == 'libreelec':
+        for node in xml_conf.getElementsByTagName('libreelec'):
+            xml_conf.renameNode(node, node.namespaceURI, 'coreelec')
+    return xml_conf
+
+
 def load_config():
     try:
-        global conf_lock
-        while conf_lock:
-            time.sleep(0.2)
-        conf_lock = True
-        if os.path.exists(configFile):
-            config_file = open(configFile, 'r')
-            config_text = config_file.read()
-            config_file.close()
-        else:
-            config_text = ''
-        if config_text == '':
-            xml_conf = minidom.Document()
-            xml_main = xml_conf.createElement('coreelec')
-            xml_conf.appendChild(xml_main)
-            xml_sub = xml_conf.createElement('addon_config')
-            xml_main.appendChild(xml_sub)
-            xml_sub = xml_conf.createElement('settings')
-            xml_main.appendChild(xml_sub)
-            config_text = xml_conf.toprettyxml()
-        else:
-            xml_conf = minidom.parseString(config_text)
-        conf_lock = False
-        return xml_conf
+        with conf_lock:
+            try:
+                with open(configFile, 'rb') as config_file:
+                    contents = config_file.read()
+            except FileNotFoundError:
+                contents = b''
+            if contents:
+                return _parse_config(contents)
+            return _parse_config(b'<coreelec><addon_config/><settings/></coreelec>')
     except Exception as e:
         dbg_log('oe::load_config', 'ERROR: (' + repr(e) + ')')
 
 
+def _sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_config(config_path, xml_conf):
+    contents = xml_conf.toprettyxml().encode('utf-8')
+    minidom.parseString(contents)
+    directory = os.path.dirname(os.path.abspath(config_path))
+    os.makedirs(directory, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile('wb', dir=directory, prefix='.oe-settings-', delete=False) as config_file:
+            temporary_path = config_file.name
+            config_file.write(contents)
+            config_file.flush()
+            os.fsync(config_file.fileno())
+        os.replace(temporary_path, config_path)
+        temporary_path = None
+        try:
+            _sync_directory(directory)
+        except OSError as e:
+            dbg_log('oe::save_config', 'ERROR: (Directory sync failed: ' + str(e) + ')')
+    finally:
+        if temporary_path is not None:
+            os.unlink(temporary_path)
+
+
 def save_config(xml_conf):
     try:
-        global configFile, conf_lock
-        while conf_lock:
-            time.sleep(0.2)
-        conf_lock = True
-        config_file = open(configFile, 'w')
-        config_file.write(xml_conf.toprettyxml())
-        config_file.close()
-        conf_lock = False
+        with conf_lock:
+            _write_config(configFile, xml_conf)
+        return True
     except Exception as e:
-        dbg_log('oe::save_config', 'ERROR: (' + repr(e) + ')')
+        dbg_log('oe::save_config', 'ERROR: (' + str(e) + ')')
+        return False
+
+
+def _migrate_settings(config_path, legacy_dir):
+    directory = os.path.dirname(config_path)
+    if os.path.isdir(directory):
+        return
+    if not os.path.isdir(legacy_dir):
+        os.makedirs(directory, exist_ok=True)
+        return
+
+    parent = os.path.dirname(directory)
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent, prefix='.oe-migrate-') as scratch:
+        staging = os.path.join(scratch, 'addon_data')
+        shutil.copytree(legacy_dir, staging)
+        staged_config = os.path.join(staging, os.path.basename(config_path))
+        if os.path.isfile(staged_config):
+            with open(staged_config, 'rb') as config_file:
+                contents = config_file.read()
+            if contents:
+                _write_config(staged_config, _parse_config(contents))
+        os.replace(staging, directory)
+    _sync_directory(parent)
 
 
 def read_module(module):
@@ -887,11 +1044,14 @@ def read_node(node_name):
 
 def remove_node(node_name):
     try:
-        xml_conf = load_config()
-        xml_node = xml_conf.getElementsByTagName(node_name)
-        for xml_main_node in xml_node:
-            xml_main_node.parentNode.removeChild(xml_main_node)
-        save_config(xml_conf)
+        with conf_lock:
+            xml_conf = load_config()
+            if xml_conf is None:
+                return
+            xml_node = xml_conf.getElementsByTagName(node_name)
+            for xml_main_node in xml_node:
+                xml_main_node.parentNode.removeChild(xml_main_node)
+            save_config(xml_conf)
     except Exception as e:
         dbg_log('oe::remove_node', 'ERROR: (' + repr(e) + ')')
 
@@ -899,13 +1059,17 @@ def remove_node(node_name):
 def read_setting(module, setting, default=None):
     try:
         xml_conf = load_config()
+        if xml_conf is None:
+            return default
         xml_settings = xml_conf.getElementsByTagName('settings')
         value = default
         for xml_setting in xml_settings:
             for xml_modul in xml_setting.getElementsByTagName(module):
                 for xml_modul_setting in xml_modul.getElementsByTagName(setting):
-                    if hasattr(xml_modul_setting.firstChild, 'nodeValue'):
-                        value = xml_modul_setting.firstChild.nodeValue
+                    text = [node.data for node in xml_modul_setting.childNodes
+                            if node.nodeType in (minidom.Node.TEXT_NODE, minidom.Node.CDATA_SECTION_NODE)]
+                    if text:
+                        value = ''.join(text)
         return value
     except Exception as e:
         dbg_log('oe::read_setting', 'ERROR: (' + repr(e) + ')')
@@ -913,37 +1077,34 @@ def read_setting(module, setting, default=None):
 
 def write_setting(module, setting, value, main_node='settings'):
     try:
-        xml_conf = load_config()
-        xml_settings = xml_conf.getElementsByTagName(main_node)
-        if len(xml_settings) == 0:
-            for xml_main in xml_conf.getElementsByTagName('coreelec'):
-                xml_sub = xml_conf.createElement(main_node)
-                xml_main.appendChild(xml_sub)
-                xml_settings = xml_conf.getElementsByTagName(main_node)
-        module_found = 0
-        setting_found = 0
-        for xml_setting in xml_settings:
-            for xml_modul in xml_setting.getElementsByTagName(module):
-                module_found = 1
-                for xml_modul_setting in xml_modul.getElementsByTagName(setting):
-                    setting_found = 1
-        if setting_found == 1:
-            if hasattr(xml_modul_setting.firstChild, 'nodeValue'):
-                xml_modul_setting.firstChild.nodeValue = value
+        with conf_lock:
+            xml_conf = load_config()
+            if xml_conf is None:
+                return False
+            sections = xml_conf.getElementsByTagName(main_node)
+            if not sections:
+                section = xml_conf.createElement(main_node)
+                xml_conf.documentElement.appendChild(section)
+                sections = [section]
+            modules = [node for section in sections for node in section.getElementsByTagName(module)]
+            if not modules:
+                module_node = xml_conf.createElement(module)
+                sections[-1].appendChild(module_node)
+                modules = [module_node]
+            settings = [node for module_node in modules for node in module_node.getElementsByTagName(setting)]
+            if settings:
+                setting_node = settings[-1]
+                for node in list(setting_node.childNodes):
+                    if node.nodeType in (minidom.Node.TEXT_NODE, minidom.Node.CDATA_SECTION_NODE):
+                        setting_node.removeChild(node)
             else:
-                xml_value = xml_conf.createTextNode(value)
-                xml_modul_setting.appendChild(xml_value)
-        else:
-            if module_found == 0:
-                xml_modul = xml_conf.createElement(module)
-                xml_setting.appendChild(xml_modul)
-            xml_setting = xml_conf.createElement(setting)
-            xml_modul.appendChild(xml_setting)
-            xml_value = xml_conf.createTextNode(value)
-            xml_setting.appendChild(xml_value)
-        save_config(xml_conf)
+                setting_node = xml_conf.createElement(setting)
+                modules[-1].appendChild(setting_node)
+            setting_node.appendChild(xml_conf.createTextNode(value))
+            return save_config(xml_conf)
     except Exception as e:
         dbg_log('oe::write_setting', 'ERROR: (' + repr(e) + ')')
+        return False
 
 
 def load_modules():
@@ -981,7 +1142,7 @@ def timestamp():
 
 def split_dialog_text(text):
     ret = [''] * 3
-    txt = re.findall('.{1,60}(?:\W|$)', text)
+    txt = re.findall(r'.{1,60}(?:\W|$)', text)
     for x in range(0, 2):
         if len(txt) > x:
             ret[x] = txt[x]
@@ -1020,36 +1181,32 @@ def exit():
 def fixed_writexml(self, writer, indent='', addindent='', newl=''):
     writer.write(indent + '<' + self.tagName)
     attrs = self._get_attributes()
-    a_names = list(attrs.keys())
-    a_names.sort()
-    for a_name in a_names:
-        writer.write(' %s="' % a_name)
-        minidom._write_data(writer, attrs[a_name].value)
-        writer.write('"')
-    if self.childNodes:
-        if len(self.childNodes) == 1 and self.childNodes[0].nodeType == minidom.Node.TEXT_NODE:
-            writer.write('>')
-            self.childNodes[0].writexml(writer, '', '', '')
-            writer.write('</%s>%s' % (self.tagName, newl))
-            return
-        writer.write('>%s' % newl)
-        for node in self.childNodes:
-            if node.nodeType is not minidom.Node.TEXT_NODE:
-                node.writexml(writer, indent + addindent, addindent, newl)
-        writer.write('%s</%s>%s' % (
-            indent,
-            self.tagName,
-            newl,
-            ))
-    else:
+    for name in sorted(attrs.keys()):
+        writer.write(' %s=%s' % (name, quoteattr(attrs[name].value)))
+    if not self.childNodes:
         writer.write('/>%s' % newl)
+        return
+
+    text_nodes = (minidom.Node.TEXT_NODE, minidom.Node.CDATA_SECTION_NODE)
+    if any(node.nodeType in text_nodes and (len(self.childNodes) == 1 or node.data.strip())
+           for node in self.childNodes):
+        writer.write('>')
+        for node in self.childNodes:
+            node.writexml(writer, '', '', '')
+        writer.write('</%s>%s' % (self.tagName, newl))
+        return
+    writer.write('>%s' % newl)
+    for node in self.childNodes:
+        if node.nodeType != minidom.Node.TEXT_NODE:
+            node.writexml(writer, indent + addindent, addindent, newl)
+    writer.write('%s</%s>%s' % (indent, self.tagName, newl))
 
 
 def parse_os_release():
     os_release_fields = re.compile(r'(?!#)(?P<key>.+)=(?P<quote>[\'\"]?)(?P<value>.+)(?P=quote)$')
     os_release_unescape = re.compile(r'\\(?P<escaped>[\'\"\\])')
     try:
-        with open('/etc/os-release') as f:
+        with open('/etc/os-release', encoding='utf-8') as f:
             info = {}
             for line in f:
                 m = re.match(os_release_fields, line)
@@ -1147,24 +1304,14 @@ else:
 
 ############################################################################################
 
+configFile = '%s/userdata/addon_data/service.coreelec.settings/oe_settings.xml' % XBMC_USER_HOME
 try:
-    configFile = '%s/userdata/addon_data/service.coreelec.settings/oe_settings.xml' % XBMC_USER_HOME
-    if not os.path.exists('%s/userdata/addon_data/service.coreelec.settings' % XBMC_USER_HOME):
-        if os.path.exists('%s/userdata/addon_data/service.libreelec.settings' % XBMC_USER_HOME):
-            shutil.copytree(('%s/userdata/addon_data/service.libreelec.settings' % XBMC_USER_HOME),
-                    ('%s/userdata/addon_data/service.coreelec.settings' % XBMC_USER_HOME))
-            with open(configFile,'r+') as f:
-                xml = f.read()
-                xml = xml.replace("<libreelec>","<coreelec>")
-                xml = xml.replace("</libreelec>","</coreelec>")
-                f.seek(0)
-                f.write(xml)
-                f.truncate()
-        else:
-            os.makedirs('%s/userdata/addon_data/service.coreelec.settings' % XBMC_USER_HOME)
-    if not os.path.exists('%s/services' % CONFIG_CACHE):
-        os.makedirs('%s/services' % CONFIG_CACHE)
-except:
-    pass
+    _migrate_settings(configFile, '%s/userdata/addon_data/service.libreelec.settings' % XBMC_USER_HOME)
+except Exception as e:
+    dbg_log('oe::migrate_settings', 'ERROR: (' + repr(e) + ')')
+try:
+    os.makedirs('%s/services' % CONFIG_CACHE, exist_ok=True)
+except OSError as e:
+    dbg_log('oe::initialize_services', 'ERROR: (' + repr(e) + ')')
 
 PIN = PINStorage()
