@@ -521,7 +521,7 @@ class updates:
         try:
             self.oe.dbg_log('updates::build_json', 'enter_function', self.oe.LOGDEBUG)
             settings = self.struct['update']['settings']
-            feeds = [(None, None)]
+            feeds = []
             if settings['ShowCustomChannels']['value'] == '1':
                 for slot in ('CustomChannel1', 'CustomChannel2', 'CustomChannel3'):
                     if settings[slot]['value']:

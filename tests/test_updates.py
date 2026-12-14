@@ -42,6 +42,7 @@ with patch.dict(sys.modules, {'xbmc': xbmc, 'xbmcgui': xbmcgui,
     MODULE = load_module('settings_updates', 'resources/lib/modules/updates.py')
 
 
+CUSTOM_FEED = 'https://updates.invalid/custom.json'
 CATALOG = {'CoreELEC-21.3': {
     'url': 'https://updates.invalid/',
     'prettyname_regex': r'21\.3',
@@ -83,7 +84,7 @@ class FakeOE:
 
     def load_url(self, url):
         self.requests.append(url)
-        return json.dumps(CATALOG if url.endswith('releases.php') else {'data': {}})
+        return json.dumps(CATALOG if url == CUSTOM_FEED else {'data': {}})
 
     def notify(self, *args):
         self.notifications.append(args)
@@ -158,12 +159,12 @@ class UpdatePolicyTests(unittest.TestCase):
                 ('manual', 'auto'), ('0', '1'), ('0', '1'), ('0', '1')):
             with self.subTest(auto=auto, notify=notify, stats=stats, custom=custom):
                 saved = {'AutoUpdate': auto, 'UpdateNotify': notify,
-                         'SubmitStats': stats, 'ShowCustomChannels': custom}
+                         'SubmitStats': stats, 'ShowCustomChannels': custom,
+                         'CustomChannel1': CUSTOM_FEED}
                 update, oe = self.create(saved)
                 update.start_service()
                 enabled = auto == 'auto' or notify == '1'
-                self.assertEqual(len(oe.requests), int(enabled))
-                self.assertTrue(all(url.endswith('releases.php') for url in oe.requests))
+                self.assertEqual(oe.requests, [CUSTOM_FEED] if enabled and custom == '1' else [])
                 oe.requests.clear()
                 self.cycle(update, oe)
                 self.assertEqual(len(oe.requests), int(enabled))
@@ -173,8 +174,25 @@ class UpdatePolicyTests(unittest.TestCase):
                 for key, value in saved.items():
                     self.assertEqual(update.struct['update']['settings'][key]['value'], value)
 
+    def test_no_implicit_catalog_on_menu_reentry_or_manual_refresh(self):
+        for saved in ({}, {'ShowCustomChannels': '1'},
+                      {'ShowCustomChannels': '0', 'CustomChannel1': CUSTOM_FEED,
+                       'Channel': 'CoreELEC-21.3'}):
+            with self.subTest(saved=saved):
+                update, oe = self.create(saved)
+                update.start_service()
+                update.load_menu(None)
+                update.load_menu(None)
+                update.do_manual_update()
+                self.assertEqual(oe.requests, [])
+                self.assertEqual(oe.winOeMain.build_menu.call_count, 2)
+                self.assertEqual(update.get_channels(), [])
+                self.assertEqual(update.get_available_builds(), [])
+                self.assertEqual(oe.saved, saved)
+
     def test_manual_page_fetches_channels_on_demand_and_reuses_result(self):
-        update, oe = self.create({'Channel': 'CoreELEC-21.3'})
+        update, oe = self.create({'Channel': 'CoreELEC-21.3', 'ShowCustomChannels': '1',
+                                  'CustomChannel1': CUSTOM_FEED})
         update.start_service()
         self.assertEqual(oe.requests, [])
         update.load_menu(None)
@@ -188,10 +206,12 @@ class UpdatePolicyTests(unittest.TestCase):
         self.assertEqual(len(oe.requests), 1)
 
     def test_explicit_manual_update_refreshes_even_with_both_switches_off(self):
-        update, oe = self.create({'Channel': 'CoreELEC-21.3'})
+        update, oe = self.create({'Channel': 'CoreELEC-21.3', 'ShowCustomChannels': '1',
+                                  'CustomChannel1': CUSTOM_FEED})
         update.start_service()
+        update.load_menu(None)
         update.do_manual_update()
-        self.assertEqual(len(oe.requests), 1)
+        self.assertEqual(oe.requests, [CUSTOM_FEED, CUSTOM_FEED])
         self.assertEqual(update.struct['update']['settings']['Build']['values'], ['21.3'])
         self.assertFalse(hasattr(update, 'update_in_progress'))
 
@@ -238,9 +258,9 @@ class UpdatePolicyTests(unittest.TestCase):
                 self.assertEqual(oe.requests, [])
 
     def test_failed_manual_catalog_is_retried_when_page_is_reopened(self):
-        update, oe = self.create()
+        update, oe = self.create({'ShowCustomChannels': '1', 'CustomChannel1': CUSTOM_FEED})
         update.start_service()
-        with patch.object(update, 'build_json', side_effect=[None, CATALOG]) as fetch:
+        with patch.object(update, 'get_json', side_effect=[None, CATALOG]) as fetch:
             update.load_menu(None)
             self.assertIsNone(update.update_json)
             update.load_menu(None)
@@ -251,17 +271,19 @@ class UpdatePolicyTests(unittest.TestCase):
         update, oe = self.create()
         update.start_service()
         update.set_custom_channel(self.item('ShowCustomChannels', '1'))
-        self.assertEqual(len(oe.requests), 1)
+        self.assertEqual(oe.requests, [])
+        update.set_custom_channel(self.item('CustomChannel1', CUSTOM_FEED))
+        self.assertEqual(oe.requests, [CUSTOM_FEED])
         self.assertFalse(update.automatic_checks_enabled())
 
     def test_chinese_channel_names_and_offline_custom_channel_catalog(self):
         first = 'https://updates.invalid/固件/releases.json'
         second = 'https://updates.invalid/损坏/releases.json'
-        official = 'https://update.coreelec.org//releases.php'
         update, oe = self.create({
             'ShowCustomChannels': '1',
             'CustomChannel1': first,
             'CustomChannel2': second,
+            'CustomChannel3': CUSTOM_FEED,
             'Channel': 'CoreELEC-中文',
         })
         custom = {
@@ -273,7 +295,7 @@ class UpdatePolicyTests(unittest.TestCase):
             },
         }
         replies = {
-            official: iter([None, json.dumps(CATALOG)]),
+            CUSTOM_FEED: iter([None, json.dumps(CATALOG)]),
             first: iter([json.dumps(custom)]),
             second: iter(['["invalid catalog"]', '{}']),
         }
@@ -294,7 +316,7 @@ class UpdatePolicyTests(unittest.TestCase):
         self.assertTrue(update.update_json_complete)
         self.assertEqual(settings['Channel']['values'], ['CoreELEC-21.3', 'CoreELEC-中文', '测试通道'])
         self.assertEqual(settings['Build']['values'], ['21.3'])
-        self.assertEqual(oe.requests, [official, first, second, official, second])
+        self.assertEqual(oe.requests, [first, second, CUSTOM_FEED, second, CUSTOM_FEED])
 
     def test_failed_custom_refresh_preserves_selected_channel_and_hides_credentials(self):
         url = 'https://user:secret@updates.invalid/releases.json?token=private'
